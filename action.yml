@@ -1,0 +1,135 @@
+name: 'RevClamp ReleaseLedger CI Gate'
+author: 'RevClamp'
+description: 'Zero-egress SOC 2 CC8.1 release attestation, streaming SHA-256 artifact manifest, ticket traceability, and PR gate.'
+branding:
+  icon: 'check-square'
+  color: 'purple'
+
+inputs:
+  artifacts-path:
+    description: 'Release artifact file or directory to hash with streaming SHA-256 (<= 25 artifacts Free; up to 5,000 with offline Team or Enterprise .lic).'
+    required: true
+  glob:
+    description: 'Optional comma-separated linear glob filter for artifact discovery (for example "**/*.tar.gz,**/*.whl").'
+    required: false
+    default: ''
+  max-files:
+    description: 'Maximum artifact files hashed (1..5000). Defaults to 25 in Free tier and 5000 in Pro tier.'
+    required: false
+    default: ''
+  max-artifact-bytes:
+    description: 'Per-artifact streaming byte cap in bytes (default 268435456 = 256 MiB, fail-closed).'
+    required: false
+    default: '268435456'
+  release-version:
+    description: 'Release version or tag (for example v2.14.0; falls back to GITHUB_REF_NAME when available).'
+    required: false
+    default: ''
+  commit-sha:
+    description: 'Release commit SHA (defaults to GITHUB_SHA).'
+    required: false
+    default: ''
+  environment:
+    description: 'Target deployment environment label (for example production or staging).'
+    required: false
+    default: 'production'
+  commits-file:
+    description: 'Optional JSON file containing commits [{ sha, message, author }] or release change metadata.'
+    required: false
+    default: ''
+  pr-metadata-file:
+    description: 'Optional JSON file containing PR metadata { number, title, body, author, approvers }.'
+    required: false
+    default: ''
+  baseline-manifest:
+    description: 'Optional prior canonical release-attestation.json to verify artifact SHA-256 integrity (RL-006).'
+    required: false
+    default: ''
+  require-ticket-link:
+    description: 'Enforce Jira/ticket key linkage on release commits (RL-003, true or false).'
+    required: false
+    default: 'false'
+  require-approval:
+    description: 'Enforce independent non-author PR reviewer approval (RL-004, true or false).'
+    required: false
+    default: 'false'
+  fail-on-policy:
+    description: 'Exit non-zero when SOC 2 CC8.1 policy gate violations occur (true or false).'
+    required: false
+    default: 'true'
+  manifest-out:
+    description: 'Optional output path for canonical sorted-key release-attestation.json.'
+    required: false
+    default: ''
+  markdown-out:
+    description: 'Optional output path for zero-echo Markdown release attestation pack.'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output path for zero-echo SARIF v2.1.0 report (GitHub Code Scanning).'
+    required: false
+    default: ''
+  policy-file:
+    description: 'Optional org waiver/policy JSON file (requires Team or Enterprise offline .lic).'
+    required: false
+    default: ''
+  signing-key-file:
+    description: 'Optional Pro org Ed25519 private key file to sign canonical manifest (requires Pro offline .lic; never logged).'
+    required: false
+    default: ''
+  write-summary:
+    description: 'Write HTML-escaped zero-echo attestation summary to GITHUB_STEP_SUMMARY (<= 1 MiB cap).'
+    required: false
+    default: 'true'
+  license-key:
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team or Enterprise fleet runs (or pass via REVCLAVE_LICENSE_KEY / RELEASELEDGER_LICENSE_JSON; masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+  license-file:
+    description: 'Optional path to offline Ed25519 .lic file (Team or Enterprise; strictly inside GITHUB_WORKSPACE or RUNNER_TEMP).'
+    required: false
+    default: ''
+  fetch-pr-metadata:
+    description: 'Opt-in GitHub API fetch of PR metadata and reviews. Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  post-pr-comment:
+    description: 'Opt-in sticky zero-echo PR attestation comment (<= 64 KiB). Default false guarantees 0 bytes outbound network egress.'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used ONLY when fetch-pr-metadata or post-pr-comment is true (masked immediately via ::add-mask::).'
+    required: false
+    default: ''
+
+outputs:
+  passed:
+    description: 'true when zero blocking SOC 2 CC8.1 policy gate violations occurred; otherwise false.'
+  exit-code:
+    description: 'Deterministic gate exit code: 0 (PASS), 1 (POLICY VIOLATION), or 2 (SECURITY/INPUT/LICENSE ERROR).'
+  tier:
+    description: 'Active execution tier (free, team, or enterprise).'
+  release-version:
+    description: 'Resolved release version string.'
+  commit-sha:
+    description: 'Resolved release commit SHA.'
+  artifact-count:
+    description: 'Number of release artifacts hashed.'
+  manifest-sha256:
+    description: 'Deterministic 64-hex SHA-256 digest of the canonical sorted-key release attestation manifest.'
+  ticket-count:
+    description: 'Number of unique Jira/change ticket keys extracted.'
+  tickets:
+    description: 'Comma-separated sorted list of extracted Jira/change ticket keys.'
+  violation-count:
+    description: 'Number of blocking SOC 2 CC8.1 policy violations.'
+  manifest-out:
+    description: 'Written canonical JSON manifest path, if requested.'
+  markdown-out:
+    description: 'Written Markdown attestation pack path, if requested.'
+  sarif-file:
+    description: 'Written SARIF v2.1.0 file path, if requested.'
+
+runs:
+  using: 'node20'
+  main: 'dist/index.mjs'
