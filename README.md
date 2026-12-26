@@ -145,10 +145,11 @@ npm test
 ## Live Companions & Release Ecosystem
 
 - **Browser-Local Release Attestation Utility (Live):** [tools.revclamp.com/release-attestation/](https://tools.revclamp.com/release-attestation/)
-- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/)
+- **RevClamp Free Browser-Local Security Tools:** [tools.revclamp.com](https://tools.revclamp.com/) ([`llms.txt`](https://tools.revclamp.com/llms.txt))
+- **ReleaseLedger CLI Pro Trust Center:** [releaseledger-cli.revclamp.com](https://releaseledger-cli.revclamp.com/)
 - **RevClamp AuditPack: Excel & PDF Export for Jira (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/186366063](https://marketplace.atlassian.com/apps/186366063/revclamp-auditpack-excel-pdf-export-for-jira)
-- **CordonKey for Jira (Live on Atlassian Marketplace):** [marketplace.atlassian.com/apps/686752692](https://marketplace.atlassian.com/apps/686752692/cordonkey-pii-secret-scanner-for-jira)
-- **CertClave IDE for JetBrains:** [plugins.jetbrains.com/plugin/37672](https://plugins.jetbrains.com/plugin/37672)
+- **CordonKey for Jira & Confluence (Live on Atlassian Marketplace):** [Jira `686752692`](https://marketplace.atlassian.com/apps/686752692/cordonkey-pii-secret-scanner-for-jira) | [Confluence `469451228`](https://marketplace.atlassian.com/apps/469451228/cordonkey-pii-secret-scanner-for-confluence)
+- **JetBrains IDE Plugins:** [RevClamp CertClave IDE](https://plugins.jetbrains.com/plugin/37672) | [RevClamp CordonKey IDE](https://plugins.jetbrains.com/plugin/37661)
 - **RevClamp ReleaseLedger for Jira:** Currently pending Atlassian Marketplace review (not yet publicly listed).
 
 ## License
