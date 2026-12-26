@@ -1,4 +1,4 @@
-MIT License (GitHub Action Wrapper & Free Core)
+MIT License
 
 Copyright (c) 2026 RevClamp
 
@@ -19,17 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Commercial Terms Notice (Optional Pro & Enterprise Licensing)
-
-The GitHub Action wrapper (`action.yml`, `dist/index.mjs`, `lib/action_runner.mjs`)
-and Free Core release attestation engine (`lib/artifact_hasher.mjs`,
-`lib/attestation_engine.mjs`, `lib/secret_redactor.mjs`) are licensed under the
-MIT License above.
-
-Optional Pro and Enterprise commercial features (fleets above 25 artifacts,
-organization policy waivers, cryptographic Ed25519 manifest signing, and air-gapped
-offline Ed25519 `.lic` entitlements) are licensed separately under RevClamp
-Commercial License Terms (https://revclamp.com/apps).
