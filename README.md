@@ -12,8 +12,8 @@ Zero-egress GitHub Marketplace Action (`node20`, `0` external dependencies, `0` 
 | Tier | Licensing Mode & Scope |
 |---|---|
 | **Free Core Action** | `$0` (MIT) -- Single-artifact or `<= 25`-artifact streaming SHA-256 attestation, canonical `release-attestation.json`, Markdown pack, SARIF v2.1.0, Jira key extraction, CC8.1 policy rules (`RL-001..RL-006`), and HTML-escaped Job Summary |
-| **Team (Offline `.lic`)** | Optional air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` artifacts, org Ed25519 manifest signing, and org policy waivers |
-| **Enterprise (Offline `.lic`)** | Optional multi-repo org air-gapped Ed25519 `.lic`, `0` bytes outbound license telemetry, up to `5,000` artifacts per release, self-hosted VPC runner support |
+| **Team Annual (Offline `.lic`)** | `$399/yr` -- Shared CLI Pro Team Annual air-gapped offline Ed25519 `.lic` inside this GitHub Action (`REVCLAVE_LICENSE_KEY` / `license-file`), `0` bytes outbound license telemetry, up to `2,500` artifacts, org Ed25519 manifest signing, and org policy waivers (`$39/mo` Team Monthly online cache leases do not unlock Action Pro offline mode) |
+| **Enterprise Annual (Offline `.lic`)** | `$999/yr` -- Shared CLI Pro multi-repo org air-gapped Ed25519 `.lic`, `0` bytes outbound license telemetry, up to `5,000` artifacts per release, self-hosted VPC runner support |
 
 Try the browser-local verifier at [tools.revclamp.com/release-attestation/](https://tools.revclamp.com/release-attestation/).
 
@@ -65,6 +65,7 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
   security-events: write
 
 jobs:
@@ -75,11 +76,11 @@ jobs:
 
       - name: Verify Jira ticket links, approval, and artifact checksums
         uses: lhphong09t2/releaseledger-github-action@v1
-        continue-on-error: true
         with:
           artifacts-path: ./build/artifacts
           commits-file: ./release-meta/commits.json
-          pr-metadata-file: ./release-meta/pr.json
+          fetch-pr-metadata: 'true'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
           require-ticket-link: 'true'
           require-approval: 'true'
           sarif-file: releaseledger.sarif
@@ -134,7 +135,7 @@ jobs:
 | `RL-006` | SOC 2 CC7.2 | Artifact SHA-256 drift or missing artifact vs `baseline-manifest` |
 | `RL-007` | Licensing Gate | Pro-only org signing or policy waiver requested without valid Pro offline `.lic` |
 
-Exit codes: `0` = PASS, `1` = Policy violation (`fail-on-policy: 'true'`), `2` = Security/input/license/cap error.
+Exit codes: `0` = PASS (or advisory mode when `fail-on-policy: 'false'`, where `passed` may be `false`), `1` = Policy violation (`fail-on-policy: 'true'`), `2` = Security/input/license/cap error.
 
 ## Local Verification
 

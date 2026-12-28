@@ -17,11 +17,19 @@ import {
   runReleaseLedgerAction,
   validateGithubApiUrl,
 } from '../lib/action_runner.mjs';
+import { hashReleaseArtifacts, matchSimpleGlob, readBoundedUtf8FileSync, streamHashSingleFile } from '../lib/artifact_hasher.mjs';
 import {
+  OWASP_FORMULA_RE,
   buildReleaseAttestation,
   canonicalJsonStringify,
+  canonicalizeObject,
+  escapeCsvCell,
+  escapeMarkdownCell,
   extractTicketKeys,
   formatSarif,
+  formatTerminal,
+  hasPathTraversalSegment,
+  sanitizeSarifUri,
 } from '../lib/attestation_engine.mjs';
 import {
   DEFAULT_PUBLIC_KEY_SPKI_B64,
@@ -1069,4 +1077,747 @@ test('formatSarif scrubs secrets, handles 100 KB unclosed PEM in <50ms, normaliz
   const sarif = JSON.parse(raw);
   const uris = sarif.runs[0].results.map((r) => r.locations[0].physicalLocation.artifactLocation.uri);
   assert.deepEqual(uris, ['etc/passwd', 'etc/shadow', 'repo/dist/app.zip']);
+});
+
+test('Adversarial hardening: depth truncation fail-closed, strict numeric and JSON schema validation, zero-width/orphan PEM redaction, and symlink env-file refusal', async () => {
+  const fx = buildFixtures();
+  try {
+    const now = new Date('2026-12-25T14:00:00Z');
+
+    // 1. Directory nesting past MAX_DIR_DEPTH (32) sets truncatedByDepth and fails closed with exit 2
+    const deepRoot = path.join(fx.workspaceDir, 'deep_rl');
+    let cur = deepRoot;
+    fs.mkdirSync(cur);
+    for (let i = 0; i < 36; i += 1) {
+      cur = path.join(cur, `d${i}`);
+      fs.mkdirSync(cur);
+    }
+    fs.writeFileSync(path.join(cur, 'pkg.bin'), 'artifact-bytes');
+    const deepHash = await hashReleaseArtifacts(deepRoot, { maxFiles: 100 });
+    assert.equal(deepHash.truncated, true);
+    assert.equal(deepHash.truncatedByDepth, true);
+    assert.ok(deepHash.notices.some((n) => /maximum directory depth/i.test(n)));
+    const deepAction = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'deep_rl',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(deepAction.exitCode, 2);
+    assert.match(deepAction.stderr, /maximum safe scan depth/i);
+
+    // 2. Strict decimal validation rejects scientific notation and decimal floats
+    for (const badEnv of [
+      { 'INPUT_MAX-ARTIFACT-BYTES': '1e4' },
+      { 'INPUT_MAX-ARTIFACT-BYTES': '2048.0' },
+      { 'INPUT_MAX-FILES': '1e1' },
+      { 'INPUT_MAX-FILES': '5.0' },
+    ]) {
+      const r = await runReleaseLedgerAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          'INPUT_ARTIFACTS-PATH': 'dist',
+          'INPUT_RELEASE-VERSION': 'v2.14.0',
+          'INPUT_COMMIT-SHA': 'abcdef1234567890',
+          ...badEnv,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for ${JSON.stringify(badEnv)}`);
+    }
+
+    // 3. Strict JSON schema validation for commits-file, pr-metadata-file, policy-file, and baseline-manifest
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_commits_field.json'), JSON.stringify({ commits: 'not-array' }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_commits_item.json'), JSON.stringify([null]));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_pr_arr.json'), JSON.stringify(['not-an-object']));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_pol.json'), JSON.stringify({ waivedRules: 'RL-006' }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_base_null.json'), JSON.stringify({ artifacts: [null] }));
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_base_sha.json'), JSON.stringify({ artifacts: [{ path: 'a.bin', sha256: 'short' }] }));
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'bad_base_dup.json'),
+      JSON.stringify({
+        artifacts: [
+          { path: 'a.bin', sha256: '0'.repeat(64) },
+          { path: 'a.bin', sha256: '1'.repeat(64) },
+        ],
+      })
+    );
+    for (const badCase of [
+      { 'INPUT_COMMITS-FILE': 'bad_commits_field.json' },
+      { 'INPUT_COMMITS-FILE': 'bad_commits_item.json' },
+      { 'INPUT_PR-METADATA-FILE': 'bad_pr_arr.json' },
+      { 'INPUT_BASELINE-MANIFEST': 'bad_base_null.json' },
+      { 'INPUT_BASELINE-MANIFEST': 'bad_base_sha.json' },
+      { 'INPUT_BASELINE-MANIFEST': 'bad_base_dup.json' },
+    ]) {
+      const r = await runReleaseLedgerAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          'INPUT_ARTIFACTS-PATH': 'dist',
+          'INPUT_RELEASE-VERSION': 'v2.14.0',
+          'INPUT_COMMIT-SHA': 'abcdef1234567890',
+          ...badCase,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for ${JSON.stringify(badCase)}`);
+    }
+    const badPolRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAVE_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_POLICY-FILE': 'bad_pol.json',
+      },
+    });
+    assert.equal(badPolRes.exitCode, 2);
+
+    // Direct buildReleaseAttestation duplicate/invalid baseline safety
+    const dupAtt = buildReleaseAttestation({
+      artifacts: [{ path: 'a.bin', sha256: '0'.repeat(64), sizeBytes: 5 }],
+      baselineManifest: {
+        artifacts: [
+          null,
+          { path: 'a.bin', sha256: '0'.repeat(64) },
+          { path: 'a.bin', sha256: '0'.repeat(64) },
+          { path: 'b.bin', sha256: 'bad' },
+        ],
+      },
+      commitSha: 'abcdef1234567890',
+      releaseVersion: 'v2.14.0',
+      timestampUtc: now.toISOString(),
+    });
+    assert.equal(dupAtt.passed, false);
+    assert.equal(dupAtt.baselineSummary.matched, 1);
+    assert.equal(dupAtt.baselineSummary.drifted, 3);
+    assert.equal(dupAtt.violations.filter((v) => v.ruleId === 'RL-006').length, 3);
+
+    // 4. Zero-width obfuscated tokens and orphan PEM END / Proc-Type markers redacted with zero echo
+    const zw = String.fromCharCode(0x200b);
+    const zwAws = ['AK', zw, 'IA', 'IOSFODNN7EXAMPLE'].join('');
+    const zwGh = ['gh', 'p_', String.fromCharCode(0xfeff), 'ReleaseObfToken0123456789abcdefghij'].join('');
+    const orphanEnd = ['-----', 'END ', 'RSA ', 'PRIVATE ', 'KEY', '-----'].join('');
+    const procEnc = 'Proc-Type: 4,ENCRYPTED';
+    const obfRes = redactReleaseText(`k=${zwAws} t=${zwGh} ${orphanEnd} ${procEnc}`);
+    assert.ok(obfRes.redactionCount >= 4);
+    for (const rawSecret of [zwAws, zwGh, orphanEnd, procEnc]) {
+      assert.equal(obfRes.redactedText.includes(rawSecret), false);
+    }
+
+    // 5. Symlinked GITHUB_OUTPUT and GITHUB_STEP_SUMMARY fail closed without creating outside targets
+    const outDir = path.join(fx.tmp, 'outside_env_rl');
+    fs.mkdirSync(outDir);
+    const outTarget = path.join(outDir, 'out.txt');
+    const sumTarget = path.join(outDir, 'sum.md');
+    const outLink = path.join(fx.tmp, 'rl_out_link.txt');
+    const sumLink = path.join(fx.tmp, 'rl_sum_link.md');
+    fs.symlinkSync(outTarget, outLink);
+    fs.symlinkSync(sumTarget, sumLink);
+    const symEnvRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_OUTPUT: outLink,
+        GITHUB_STEP_SUMMARY: sumLink,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(symEnvRes.exitCode, 2);
+    assert.equal(fs.existsSync(outTarget), false);
+    assert.equal(fs.existsSync(sumTarget), false);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Redactor parity: 512 KiB KV/PEM zero-ReDoS, invisible/percent/\\uXXXX probes, whsec_/aws_secret/lookbehind, lastIndexOf @ URI, order-independent SAS, placeholder exemptions, and null-prototype canonicalizeObject', () => {
+  // 1. Zero ReDoS on 512 KiB 'a'.repeat(...) + '=' and 'secret'.repeat(...)
+  for (const payload of [
+    'a'.repeat(512 * 1024) + '=',
+    'a'.repeat(512 * 1024) + '=1; token=1',
+    'secret'.repeat(85000),
+  ]) {
+    const t0 = performance.now();
+    redactReleaseText(payload);
+    assert.ok(performance.now() - t0 < 250, '512 KiB KV scan must finish < 250ms');
+  }
+
+  // 2. Linear redactPemBlocks on 512 KiB literal \n / \r\n PEM blocks
+  const pemHdr = ['-----', 'BEGIN ', 'RSA PRIVATE ', 'KEY-----'].join('');
+  const pemEnd = ['-----', 'END ', 'RSA PRIVATE ', 'KEY-----'].join('');
+  assert.equal(
+    redactReleaseText(`${pemHdr}\\r\\nMIIEpAIBAAKCAQEALitSecretBody\\n${pemEnd}`).redactedText.includes('LitSecretBody'),
+    false
+  );
+  const t1 = performance.now();
+  const truncLit = redactReleaseText(`${pemHdr}\\n${'A'.repeat(512 * 1024)}`);
+  assert.ok(performance.now() - t1 < 250, '512 KiB unclosed literal-newline PEM must finish < 250ms');
+  assert.equal(truncLit.redactedText, '[REDACTED_PRIVATE_KEY]');
+
+  // 3. Invisible Unicode (\u034F, \u180E, \u00AD, \u202E), bounded 2-pass percent, \uXXXX, and combined decode probes
+  const skPrefix = ['sk_', 'live_'].join('');
+  const rkPrefix = ['rk_', 'live_'].join('');
+  const whPrefix = ['wh', 'sec_'].join('');
+  const obfAws = ['AK', String.fromCharCode(0x034f), 'IA', String.fromCharCode(0x180e), 'IOSFODNN7EXAMPLE'].join('');
+  const dblPctGh = ['%2567h', 'p_', 'B'.repeat(32)].join('');
+  const uEscSk = `${skPrefix}\\u0035${'1C'.repeat(12)}`;
+  const combo = `\\u0073k_live_%35${'1D'.repeat(12)}`;
+  for (const [sample, leaked] of [
+    [`k=${obfAws}`, obfAws],
+    [`t=${dblPctGh}`, 'B'.repeat(32)],
+    [`s=${uEscSk}`, '1C'.repeat(12)],
+    [`c=${combo}`, '1D'.repeat(12)],
+  ]) {
+    const r = redactReleaseText(sample);
+    assert.ok(r.redactionCount >= 1, `Expected redaction for ${sample.slice(0, 16)}`);
+    assert.equal(r.redactedText.includes(leaked), false, `Leaked fragment ${leaked.slice(0, 8)}`);
+  }
+
+  // 4. whsec_, mixed-case aws_secret_access_key, lookbehind example_sk_live_ / dummy_rk_live_, lastIndexOf('@') URI, order-independent SAS, live-prefix placeholders
+  const awsSecVal = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCY99887766ZZ';
+  const whVal = `${whPrefix}AbCdEfGhIjKlMnOpQrStUvWx`;
+  const exSk = `example_${skPrefix}${'E'.repeat(24)}`;
+  const dmRk = `dummy_${rkPrefix}${'F'.repeat(24)}`;
+  const phSk = `DUMMY_${skPrefix}${'G'.repeat(20)}`;
+  const multi = [
+    `Aws_Secret_Access_Key=${awsSecVal}`,
+    `WH=${whVal}`,
+    exSk,
+    dmRk,
+    phSk,
+    'postgres://svc:p@ss@word@db.internal:5432/prod',
+    'postgres://svc:FAKE_PASS@db.internal/app',
+    'https://acct.blob.core.windows.net/c?sig=SasAlpha998877&sv=2022-11-02',
+    'https://acct.blob.core.windows.net/c?sv=2022-11-02&SIG=SasUpper112233',
+  ].join('\n');
+  const mRes = redactReleaseText(multi);
+  for (const secret of [
+    awsSecVal,
+    whVal,
+    'E'.repeat(24),
+    'F'.repeat(24),
+    'G'.repeat(20),
+    'p@ss@word',
+    'FAKE_PASS',
+    'SasAlpha998877',
+    'SasUpper112233',
+  ]) {
+    assert.equal(mRes.redactedText.includes(secret), false, `Failed to redact ${secret}`);
+  }
+
+  // 5. safeJsonParse depth ceiling & Object.create(null) dangerous-key filtering
+  assert.throws(() => safeJsonParse('['.repeat(140) + ']'.repeat(140)), (err) => err?.code === 'ERR_JSON_DEPTH');
+  const parsedNull = safeJsonParse('{"ok":1,"__proto__":{"p":1},"constructor":{"prototype":{"q":2}}}');
+  assert.equal(Object.getPrototypeOf(parsedNull), null);
+  assert.equal(({}).p, undefined);
+  assert.equal(({}).q, undefined);
+  const canon = canonicalizeObject({ z: 1, __proto__: { bad: 1 }, constructor: { bad: 2 }, prototype: { bad: 3 }, a: { b: 2 } });
+  assert.equal(Object.getPrototypeOf(canon), null);
+  assert.equal(Object.getPrototypeOf(canon.a), null);
+  assert.deepEqual(Object.keys(canon), ['a', 'z']);
+});
+
+test('Attestation hardening: BOM/NUL/ELOOP reads, traversal/SARIF, invisible-Unicode SoD/tickets/ignored/waivers, OWASP CSV, MD \\u2028/\\u2029, ::add-mask:: control guard, and zero-echo JSON errors', async () => {
+  const fx = buildFixtures();
+  try {
+    const now = new Date('2026-12-25T14:00:00Z');
+
+    // 1. readBoundedUtf8FileSync & streamHashSingleFile BOM/NUL/UTF-8/ELOOP/limit hardening
+    const bom16Le = path.join(fx.workspaceDir, 'u16le.json');
+    const bom16Be = path.join(fx.workspaceDir, 'u16be.json');
+    const bom32Be = path.join(fx.workspaceDir, 'u32be.json');
+    const lateNul = path.join(fx.workspaceDir, 'latenul.json');
+    const badUtf8 = path.join(fx.workspaceDir, 'badutf8.json');
+    fs.writeFileSync(bom16Le, Buffer.from([0xff, 0xfe, 0x7b, 0x00]));
+    fs.writeFileSync(bom16Be, Buffer.from([0xfe, 0xff, 0x00, 0x7b]));
+    fs.writeFileSync(bom32Be, Buffer.from([0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 0x7b]));
+    const bufLate = Buffer.alloc(12000, 0x41);
+    bufLate[11000] = 0x00;
+    fs.writeFileSync(lateNul, bufLate);
+    fs.writeFileSync(badUtf8, Buffer.from([0xc3, 0x28]));
+    for (const f of [bom16Le, bom16Be, bom32Be, lateNul, badUtf8]) {
+      const r = readBoundedUtf8FileSync(f, 65536);
+      assert.equal(r.ok, false, `Expected binary/non-UTF-8 refusal for ${path.basename(f)}`);
+    }
+
+    const symPath = path.join(fx.workspaceDir, 'sym_art.bin');
+    fs.symlinkSync(path.join(fx.distDir, 'app-v2.14.0.tar.gz'), symPath);
+    const symRead = readBoundedUtf8FileSync(symPath, 4096);
+    assert.equal(symRead.ok, false);
+    assert.match(symRead.error, /symbolic link/i);
+    assert.equal(symRead.error.includes(fx.workspaceDir), false);
+    const symHash = await streamHashSingleFile(symPath, 'sym_art.bin', 4096);
+    assert.equal(symHash.ok, false);
+    assert.match(symHash.error, /symbolic link/i);
+    assert.equal((await streamHashSingleFile(path.join(fx.distDir, 'app-v2.14.0.tar.gz'), 'a.bin', -5)).exitCode, 2);
+
+    // 2. hasPathTraversalSegment & sanitizeSarifUri
+    const zw = String.fromCharCode(0x200b);
+    for (const badPath of ['../secret', '%2e%2e/secret', `a/.${zw}./b`, 'file:///etc/passwd', 'C:/win', '/abs', 'a\0b']) {
+      assert.equal(hasPathTraversalSegment(badPath), true, `Expected traversal flag for ${badPath}`);
+    }
+    assert.equal(hasPathTraversalSegment('dist/app-v2.14.0.tar.gz'), false);
+    const ghTok = ['gh', 'p_', 'S'.repeat(32)].join('');
+    const sarifUri = sanitizeSarifUri(`file://C:%5c.%2e%2f.${zw}.%2f${ghTok}/app.zip`);
+    assert.equal(sarifUri.includes('..'), false);
+    assert.equal(sarifUri.includes(ghTok), false);
+    assert.equal(sarifUri, '[REDACTED_GITHUB_TOKEN]/app.zip');
+
+    // 3. Invisible Unicode stripping in SoD, tickets, waivers, and ignored dirs
+    const cgj = String.fromCharCode(0x034f);
+    assert.deepEqual(extractTicketKeys(`PR${cgj}OJ-123`), ['PROJ-123']);
+    const sodAtt = buildReleaseAttestation({
+      artifacts: [{ path: 'a.bin', sha256: '0'.repeat(64), sizeBytes: 5 }],
+      commitSha: 'abcdef1234567890',
+      releaseVersion: 'v2.14.0',
+      requireApproval: true,
+      prMetadata: { number: 9, title: 'REL-1', author: 'alice', approvers: [`ali${zw}ce`] },
+      timestampUtc: now.toISOString(),
+    });
+    assert.ok(sodAtt.violations.some((v) => v.ruleId === 'RL-004'));
+
+    const waiveAtt = buildReleaseAttestation({
+      artifacts: [],
+      commitSha: 'abcdef1234567890',
+      releaseVersion: 'v2.14.0',
+      hasProLicense: true,
+      proPolicy: { waivedRules: [`R${zw}L-001`] },
+      timestampUtc: now.toISOString(),
+    });
+    assert.equal(waiveAtt.waivedCount, 1);
+
+    const ignDir = path.join(fx.workspaceDir, `ign_${Date.now()}`);
+    fs.mkdirSync(path.join(ignDir, `.g${zw}it`), { recursive: true });
+    fs.writeFileSync(path.join(ignDir, `.g${zw}it`, 'config'), 'ignored');
+    fs.writeFileSync(path.join(ignDir, 'real.bin'), 'bytes');
+    const ignHash = await hashReleaseArtifacts(ignDir, { maxFiles: 10 });
+    assert.deepEqual(ignHash.artifacts.map((a) => a.path), ['real.bin']);
+
+    // Duplicate baseline path disguised with zero-width char fails closed
+    fs.writeFileSync(
+      path.join(fx.workspaceDir, 'dup_zw_base.json'),
+      JSON.stringify({
+        artifacts: [
+          { path: 'a.bin', sha256: '0'.repeat(64) },
+          { path: `a${zw}.bin`, sha256: '1'.repeat(64) },
+        ],
+      })
+    );
+    const dupZwRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_BASELINE-MANIFEST': 'dup_zw_base.json',
+      },
+    });
+    assert.equal(dupZwRes.exitCode, 2);
+
+    // 4. Expanded OWASP CSV formula neutralization & MD \u2028/\u2029 normalization
+    for (const prefix of ['\u2212', '\uFE62', '\uFE63', '\uFE66', '\uFE6B', '\uFF1D', '\uFF0B', '\u00AD', '\u034F', '\u180E', '\u200B', '  ']) {
+      const sample = `${prefix}=SUM(1,2)`;
+      assert.equal(OWASP_FORMULA_RE.test(sample), true);
+      assert.ok(escapeCsvCell(sample).startsWith('"\''));
+    }
+    const ls = String.fromCharCode(0x2028);
+    const ps = String.fromCharCode(0x2029);
+    assert.equal(escapeMarkdownCell(`a${ls}b${ps}c${String.fromCharCode(0x0085)}d`), 'a b cd');
+    assert.equal(escapeHtmlMarkdown(`a${ls}b${ps}c${String.fromCharCode(0x009b)}d`), 'a b cd');
+
+    // 5. ::add-mask:: rejects control chars/\u2028/\u2029 AND malformed commits JSON error scrubs secrets
+    const ctrlSecret = `tok_${ls}ctrl_rl_99`;
+    const leakCommit = ['sk_', 'live_', 'CommitJsonErrLeak1234567890'].join('');
+    fs.writeFileSync(path.join(fx.workspaceDir, 'bad_commits_leak.json'), `{bad ${leakCommit}`);
+    const errRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_GITHUB-TOKEN': ctrlSecret,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'bad_commits_leak.json',
+      },
+    });
+    assert.equal(errRes.exitCode, 2);
+    assert.equal(errRes.stdout.includes(`::add-mask::${ctrlSecret}`), false);
+    assert.equal(errRes.stderr.includes(leakCommit), false);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Glob ** matching, finite limit validation, RUNNER_TEMP basename containment, and bounded GitHub API body reads', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    // 1. action.yml glob example (**/*.tar.gz,**/*.whl) matches root-level and nested files cleanly.
+    assert.equal(matchSimpleGlob('**/*.tar.gz,**/*.whl', 'app.tar.gz'), true);
+    assert.equal(matchSimpleGlob('**/*.tar.gz,**/*.whl', 'sub/dir/app.tar.gz'), true);
+    assert.equal(matchSimpleGlob('**/*.tar.gz,**/*.whl', 'wheel.whl'), true);
+    assert.equal(matchSimpleGlob('**/*.tar.gz,**/*.whl', 'app.zip'), false);
+    assert.equal(matchSimpleGlob('dist/**/*.tar.gz', 'dist/app.tar.gz'), true);
+    assert.equal(matchSimpleGlob('dist/**/*.tar.gz', 'dist/a/b/app.tar.gz'), true);
+    assert.equal(matchSimpleGlob('dist/**', 'dist/a/b.tar.gz'), true);
+    assert.equal(matchSimpleGlob('a/*/c.tar.gz', 'a/c.tar.gz'), false);
+    assert.equal(matchSimpleGlob('a/*/c.tar.gz', 'a/b/c.tar.gz'), true);
+
+    const globDir = path.join(fx.workspaceDir, 'glob_tree');
+    fs.mkdirSync(path.join(globDir, 'sub'), { recursive: true });
+    fs.writeFileSync(path.join(globDir, 'root.tar.gz'), 'root-pkg');
+    fs.writeFileSync(path.join(globDir, 'sub', 'nested.whl'), 'nested-whl');
+    fs.writeFileSync(path.join(globDir, 'ignore.txt'), 'skip-me');
+    const globRes = await hashReleaseArtifacts(globDir, { glob: '**/*.tar.gz,**/*.whl', maxFiles: 25 });
+    assert.equal(globRes.ok, true);
+    assert.deepEqual(
+      globRes.artifacts.map((a) => a.path),
+      ['root.tar.gz', 'sub/nested.whl']
+    );
+
+    // 2. Non-finite/invalid maxFiles and maxArtifactBytes fail closed instead of bypassing bounds via NaN.
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxFiles: NaN })).ok, false);
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxFiles: Infinity })).ok, false);
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxFiles: 0 })).ok, false);
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxArtifactBytes: NaN })).ok, false);
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxArtifactBytes: Infinity })).ok, false);
+    assert.equal((await hashReleaseArtifacts(fx.distDir, { maxArtifactBytes: 0 })).ok, false);
+
+    // 3. Single artifact inside RUNNER_TEMP (outside cwd) uses basename instead of ../../ traversal path.
+    const tempArt = path.join(fx.runnerTempDir, 'temp-release.tar.gz');
+    fs.writeFileSync(tempArt, 'temp-release-bytes');
+    const tempRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.runnerTempDir,
+        'INPUT_ARTIFACTS-PATH': tempArt,
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(tempRes.exitCode, 0, tempRes.stderr || tempRes.stdout);
+    assert.equal(tempRes.attestation.artifacts.length, 1);
+    assert.equal(tempRes.attestation.artifacts[0].path, 'temp-release.tar.gz');
+    assert.equal(hasPathTraversalSegment(tempRes.attestation.artifacts[0].path), false);
+
+    // 4. upsertPrComment cancels write response body, and fetchPrMetadataFromApi rejects malformed/oversized bodies.
+    const evFile = path.join(fx.workspaceDir, 'pr_event_bounds.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 77 } }));
+    const apiTok = ['gh', 'p', '_', 'B'.repeat(32)].join('');
+
+    let writeBodyCancelled = 0;
+    const commentRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async (_url, init) => {
+        if (init.method === 'GET') {
+          return {
+            status: 200,
+            headers: new Headers(),
+            json: async () => [],
+          };
+        }
+        return {
+          status: 201,
+          headers: new Headers(),
+          body: { cancel: async () => { writeBodyCancelled += 1; } },
+        };
+      },
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+        GITHUB_EVENT_PATH: evFile,
+        'INPUT_GITHUB-TOKEN': apiTok,
+        'INPUT_POST-PR-COMMENT': 'true',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(commentRes.exitCode, 0);
+    assert.equal(writeBodyCancelled, 1);
+
+    let badLenCancelled = 0;
+    const badLenRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async () => ({
+        status: 200,
+        headers: new Headers({ 'Content-Length': 'not-a-number' }),
+        body: { cancel: async () => { badLenCancelled += 1; } },
+        json: async () => ({ title: 'REL-1 ok' }),
+      }),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+        GITHUB_EVENT_PATH: evFile,
+        'INPUT_GITHUB-TOKEN': apiTok,
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(badLenRes.exitCode, 0);
+    assert.equal(badLenCancelled, 1);
+    assert.match(badLenRes.stdout, /::warning::PR metadata fetch failed:/);
+
+    let bigStreamCancelled = 0;
+    const bigChunk = new Uint8Array(6 * 1024 * 1024);
+    const bigStream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(bigChunk);
+      },
+      cancel() {
+        bigStreamCancelled += 1;
+      },
+    });
+    const bigRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async () => new Response(bigStream, { status: 200 }),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+        GITHUB_EVENT_PATH: evFile,
+        'INPUT_GITHUB-TOKEN': apiTok,
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(bigRes.exitCode, 0);
+    assert.ok(bigStreamCancelled >= 1);
+    assert.match(bigRes.stdout, /::warning::PR metadata fetch failed:.*size limit/i);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('bounded JWT scan completes within strict latency ceiling on 256 KiB adversarial input', () => {
+  const t0 = performance.now();
+  const res = redactReleaseText('-eyJ'.repeat(65536));
+  const elapsedMs = performance.now() - t0;
+  assert.equal(res.redactionCount, 0);
+  assert.equal(elapsedMs < 250, true, `256 KiB JWT scan took ${elapsedMs.toFixed(1)}ms`);
+});
+
+test('single file excluded by glob reports scannedFiles=0 and invalid clock fails closed', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-action-excl-'));
+  try {
+    const filePath = path.join(tmp, 'app.txt');
+    fs.writeFileSync(filePath, 'hello');
+    const excluded = await hashReleaseArtifacts(filePath, { glob: '*.tar.gz', singleRelPath: 'app.txt' });
+    assert.equal(excluded.ok, true);
+    assert.equal(excluded.scannedFiles, 0);
+    assert.equal(excluded.artifacts.length, 0);
+
+    const actionExcl = await runReleaseLedgerAction({
+      cwd: tmp,
+      nowDate: new Date('2026-12-25T12:00:00Z'),
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        'INPUT_ARTIFACTS-PATH': 'app.txt',
+        INPUT_GLOB: '*.tar.gz',
+        'INPUT_RELEASE-VERSION': 'v1.0.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(actionExcl.exitCode, 1);
+    assert.equal(actionExcl.outputs['artifact-count'], '0');
+    assert.ok(actionExcl.attestation.violations.some((v) => v.ruleId === 'RL-001'));
+
+    const badClock = await runReleaseLedgerAction({
+      cwd: tmp,
+      nowDate: new Date('invalid'),
+      env: {
+        GITHUB_WORKSPACE: tmp,
+        'INPUT_ARTIFACTS-PATH': 'app.txt',
+      },
+    });
+    assert.equal(badClock.exitCode, 2);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('formatTerminal neutralizes workflow commands and require-approval fails closed when PR metadata API fetch fails', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. formatTerminal strips newlines, C0/C1 controls, and Unicode line separators
+    const term = formatTerminal(
+      {
+        passed: false,
+        manifestSha256: '0'.repeat(64),
+        manifest: {
+          releaseVersion: 'v1.0.0\n::warning::ver',
+          commitSha: 'abcdef1234567890',
+          environment: 'production',
+          artifacts: [],
+          tickets: [],
+          waivedCount: 0,
+          secretsScrubbedCount: 0,
+          violations: [
+            {
+              ruleId: 'RL-006',
+              control: 'CC8.1',
+              target: 'x\n::error::forged\n::stop-commands::t',
+              message: 'Hash mismatch\r\n::notice::spoof\u2028tail',
+            },
+          ],
+        },
+      },
+      'Free\n::error::banner'
+    );
+    assert.equal(term.includes('\u2028'), false);
+    assert.equal(
+      term.split('\n').some((ln) => /^::(?:error|stop-commands|warning|notice)::/.test(ln)),
+      false,
+      'Workflow commands must never start a terminal output line'
+    );
+
+    // 2. require-approval + fetch-pr-metadata fails closed (exit 2) on API error instead of using untrusted PR file
+    const evFile = path.join(fx.workspaceDir, 'pr_ev.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 7 } }));
+    const prFile = path.join(fx.workspaceDir, 'untrusted_pr.json');
+    fs.writeFileSync(
+      prFile,
+      JSON.stringify({ number: 7, title: 'REL-1 release', author: 'dev1', approvers: ['reviewer1'] })
+    );
+    const res = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async () => new Response('upstream error', { status: 500 }),
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+        GITHUB_EVENT_PATH: evFile,
+        'INPUT_GITHUB-TOKEN': 'ghs_test_token_1234567890',
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_REQUIRE-APPROVAL': 'true',
+        'INPUT_PR-METADATA-FILE': 'untrusted_pr.json',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(res.exitCode, 2, 'require-approval must fail closed when PR metadata fetch fails');
+    assert.match(res.stderr, /PR metadata fetch failed/i);
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('missing PR author fails SoD, truncated review pagination fails closed, and unreadable artifact directory fails closed', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T12:00:00Z');
+  try {
+    // 1. Missing prMetadata.author must never count approvers as independent under requireApproval
+    const noAuthorAtt = buildReleaseAttestation({
+      artifacts: [{ path: 'dist/app.js', sizeBytes: 10, sha256: 'a'.repeat(64) }],
+      commitSha: 'abcdef1234567890',
+      environment: 'production',
+      prMetadata: { number: 12, title: 'REL-12', author: '', approvers: ['alice'] },
+      releaseVersion: 'v1.2.3',
+      requireApproval: true,
+      timestampUtc: now.toISOString(),
+    });
+    assert.equal(noAuthorAtt.passed, false);
+    assert.equal(noAuthorAtt.manifest.pullRequest.independentApprovers.length, 0);
+    assert.ok(noAuthorAtt.violations.some((v) => v.ruleId === 'RL-004'));
+
+    // 2. PR review pagination exceeding GITHUB_API_MAX_PAGES (10) fails closed (exit 2)
+    const evFile = path.join(fx.workspaceDir, 'pr_ev_many.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 19 } }));
+    const manyPageRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      fetchImpl: async (url) => {
+        if (String(url).includes('/reviews')) {
+          const m = String(url).match(/page=(\d+)/);
+          const nextPage = m ? Number(m[1]) + 1 : 2;
+          return new Response(
+            JSON.stringify([{ user: { login: `rev${nextPage}` }, state: 'APPROVED' }]),
+            {
+              status: 200,
+              headers: {
+                'Content-Type': 'application/json',
+                Link: `<https://api.github.com/repos/lhphong09t2/demo-repo/pulls/19/reviews?per_page=100&page=${nextPage}>; rel="next"`,
+              },
+            }
+          );
+        }
+        return new Response(
+          JSON.stringify({ title: 'REL-19', body: '', user: { login: 'author1' } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      },
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+        GITHUB_EVENT_PATH: evFile,
+        'INPUT_GITHUB-TOKEN': 'ghs_test_token_1234567890',
+        'INPUT_FETCH-PR-METADATA': 'true',
+        'INPUT_REQUIRE-APPROVAL': 'true',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(manyPageRes.exitCode, 2);
+    assert.equal(manyPageRes.outputs.passed, 'false');
+    assert.match(manyPageRes.stderr, /pagination/i);
+
+    // 3. Unreadable subdirectory inside artifacts-path sets truncated/truncatedByErrors and exits 2
+    if (typeof process.getuid !== 'function' || process.getuid() !== 0) {
+      const artDir = path.join(fx.workspaceDir, 'art_with_unreadable');
+      const secretSub = path.join(artDir, 'locked_dir');
+      fs.mkdirSync(secretSub, { recursive: true });
+      fs.writeFileSync(path.join(artDir, 'ok.bin'), 'ok');
+      fs.chmodSync(secretSub, 0o000);
+      try {
+        const hashRes = await hashReleaseArtifacts(artDir, { maxFiles: 25 });
+        assert.equal(hashRes.truncated, true);
+        assert.equal(hashRes.truncatedByErrors, true);
+        const actRes = await runReleaseLedgerAction({
+          cwd: fx.workspaceDir,
+          nowDate: now,
+          env: {
+            GITHUB_WORKSPACE: fx.workspaceDir,
+            'INPUT_ARTIFACTS-PATH': 'art_with_unreadable',
+            'INPUT_RELEASE-VERSION': 'v2.14.0',
+            'INPUT_COMMIT-SHA': 'abcdef1234567890',
+          },
+        });
+        assert.equal(actRes.exitCode, 2);
+        assert.equal(actRes.outputs.passed, 'false');
+        assert.match(actRes.stderr, /unreadable/i);
+      } finally {
+        fs.chmodSync(secretSub, 0o755);
+      }
+    }
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
 });
