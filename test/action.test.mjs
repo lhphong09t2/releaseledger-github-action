@@ -1821,3 +1821,17 @@ test('missing PR author fails SoD, truncated review pagination fails closed, and
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }
 });
+
+test('verifyOfflineLicense fails closed with INVALID_CLOCK when nowDate is NaN', () => {
+  const fx = buildFixtures();
+  try {
+    const res = verifyOfflineLicense(fx.teamLic, {
+      publicKey: fx.publicKey,
+      nowDate: new Date(Number.NaN),
+    });
+    assert.equal(res.valid, false);
+    assert.equal(res.status, 'INVALID_CLOCK');
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
