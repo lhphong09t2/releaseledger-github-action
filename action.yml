@@ -70,11 +70,11 @@ inputs:
     required: false
     default: ''
   policy-file:
-    description: 'Optional org waiver/policy JSON file (requires Team or Enterprise offline .lic).'
+    description: 'Optional org waiver/policy JSON file ({ waivedRules, waivers, owner, reason, expiresAt } for RL-001..RL-004, RL-006; RL-005 and RL-007 are non-waivable; requires Team or Enterprise offline .lic).'
     required: false
     default: ''
   signing-key-file:
-    description: 'Optional Pro org Ed25519 private key file to sign canonical manifest (requires Pro offline .lic; never logged).'
+    description: 'Optional Pro org Ed25519 private key file (PKCS#8 PEM or OKP Ed25519 JWK JSON) to sign canonical manifest (requires Pro offline .lic; never logged).'
     required: false
     default: ''
   write-summary:
@@ -82,7 +82,7 @@ inputs:
     required: false
     default: 'true'
   license-key:
-    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet runs (Team Monthly $39/mo online cache leases do not unlock Action Pro offline mode; or pass via REVCLAVE_LICENSE_KEY / RELEASELEDGER_LICENSE_JSON; masked immediately via ::add-mask::).'
+    description: 'Optional air-gapped offline Ed25519 .lic JSON secret for Team Annual ($399/yr) or Enterprise Annual ($999/yr) fleet runs (Team Monthly $39/mo online cache leases do not unlock Action Pro offline mode; or pass via REVCLAMP_LICENSE_KEY / REVCLAVE_LICENSE_KEY / RELEASELEDGER_LICENSE_JSON; masked immediately via ::add-mask::).'
     required: false
     default: ''
   license-file:

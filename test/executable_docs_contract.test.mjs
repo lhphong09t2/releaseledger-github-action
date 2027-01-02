@@ -3,6 +3,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { ACTION_VERSION } from '../lib/action_runner.mjs';
+import { formatSarif } from '../lib/attestation_engine.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
@@ -43,7 +45,7 @@ function parseActionYml(yml) {
   return { inputs, defaults, outputs, exitDesc, mainEntry };
 }
 
-test('executable docs contract: action.yml inputs, defaults, outputs, and entrypoint match runtime', () => {
+test('executable docs contract: action.yml inputs, defaults, outputs, and entrypoint match runtime and README 1:1', () => {
   const pkg = JSON.parse(readRel('package.json'));
   assert.match(pkg.scripts.test, /test\/\*\.test\.mjs/, 'npm test must include test/*.test.mjs');
 
@@ -71,23 +73,96 @@ test('executable docs contract: action.yml inputs, defaults, outputs, and entryp
   for (const m of readme.matchAll(/outputs\.([a-z0-9-]+)/g)) {
     assert.ok(yml.outputs.includes(m[1]), `README.md references unknown output "${m[1]}"`);
   }
+
+  const docInputs = new Set();
+  const docOutputs = new Set();
+  let section = '';
   for (const line of readme.split('\n')) {
+    if (/^##\s+Inputs\b/.test(line)) section = 'inputs';
+    else if (/^##\s+Outputs\b/.test(line)) section = 'outputs';
+    else if (/^##\s+/.test(line)) section = '';
+
     const tm = line.match(/^\|\s*`([a-z0-9-]+)`\s*\|\s*[^|]*\|\s*`([^`]*)`/);
-    if (tm && Object.hasOwn(yml.defaults, tm[1])) {
-      const docDef = tm[2].replace(/^['"]|['"]$/g, '');
-      if (docDef !== '(empty)' || yml.defaults[tm[1]] !== '') {
-        assert.equal(docDef, yml.defaults[tm[1]], `Default mismatch for ${tm[1]}`);
+    if (section === 'inputs' && tm) {
+      docInputs.add(tm[1]);
+      if (Object.hasOwn(yml.defaults, tm[1])) {
+        const docDef = tm[2].replace(/^['"]|['"]$/g, '');
+        if (docDef !== '(empty)' || yml.defaults[tm[1]] !== '') {
+          assert.equal(docDef, yml.defaults[tm[1]], `Default mismatch for ${tm[1]}`);
+        }
       }
     }
+    const om = line.match(/^\|\s*`([a-z0-9-]+)`\s*\|/);
+    if (section === 'outputs' && om) {
+      docOutputs.add(om[1]);
+    }
+  }
+
+  for (const input of yml.inputs) {
+    assert.ok(docInputs.has(input), `README.md Inputs table missing action.yml input "${input}"`);
+  }
+  for (const output of yml.outputs) {
+    assert.ok(docOutputs.has(output), `README.md Outputs table missing action.yml output "${output}"`);
   }
 });
 
-test('executable docs contract: exit codes, format flags, free-tier cap, and zero-egress claims match docs', () => {
+test('executable docs contract: lockstep version parity, canonical URLs, exit codes, free-tier cap, and honest claims', () => {
+  const pkg = JSON.parse(readRel('package.json'));
   const runnerSrc = readRel('lib/action_runner.mjs');
   const ymlRaw = readRel('action.yml');
   const yml = parseActionYml(ymlRaw);
   const readme = readRel('README.md');
   const commercial = readRel('COMMERCIAL.md');
+  const securityMd = readRel('SECURITY.md');
+
+  // Lockstep version parity across package.json, ACTION_VERSION, and formatSarif default
+  assert.equal(ACTION_VERSION, pkg.version, 'ACTION_VERSION must match package.json version in lockstep');
+  const defaultSarif = JSON.parse(formatSarif({ manifestSha256: '0'.repeat(64), violations: [] }));
+  assert.equal(
+    defaultSarif.runs[0].tool.driver.version,
+    pkg.version,
+    'formatSarif default toolVersion must match package.json version in lockstep'
+  );
+
+  // Canonical URLs across package.json, SARIF, runtime, README, and COMMERCIAL
+  const canonicalSite = 'https://releaseledger-cli.revclamp.com/';
+  assert.equal(pkg.homepage, canonicalSite, 'package.json homepage must point to canonical trust center');
+  assert.equal(defaultSarif.runs[0].tool.driver.informationUri, canonicalSite, 'SARIF informationUri must match canonical site');
+  assert.ok(readme.includes(canonicalSite), 'README.md must link canonical site');
+  assert.ok(commercial.includes(canonicalSite), 'COMMERCIAL.md must link canonical site');
+
+  const allCheckedTexts = [
+    ['package.json', readRel('package.json')],
+    ['README.md', readme],
+    ['COMMERCIAL.md', commercial],
+    ['SECURITY.md', securityMd],
+    ['action.yml', ymlRaw],
+    ['lib/action_runner.mjs', runnerSrc],
+    ['lib/attestation_engine.mjs', readRel('lib/attestation_engine.mjs')],
+    ['lib/license_engine.mjs', readRel('lib/license_engine.mjs')],
+  ];
+  for (const [label, text] of allCheckedTexts) {
+    assert.equal(
+      text.includes('https://tools.revclamp.com/release-attestation/'),
+      false,
+      `${label} must not reference legacy tools.revclamp.com/release-attestation/ URL`
+    );
+    assert.equal(
+      text.includes('https://revclamp.com/apps'),
+      false,
+      `${label} must not reference legacy revclamp.com/apps URL`
+    );
+  }
+  for (const [label, text] of [
+    ['README.md', readme],
+    ['COMMERCIAL.md', commercial],
+    ['SECURITY.md', securityMd],
+    ['action.yml', ymlRaw],
+  ]) {
+    assert.equal(/\bSBOM\b/i.test(text), false, `${label} must not claim SBOM functionality`);
+  }
+  assert.ok(securityMd.includes('security@apps.revclamp.com'), 'SECURITY.md must use security@apps.revclamp.com');
+  assert.equal(securityMd.includes('support@apps.revclamp.com'), false, 'SECURITY.md must not use support@apps.revclamp.com');
 
   const freeCap = Number(runnerSrc.match(/export\s+const\s+FREE_MAX_ARTIFACTS\s*=\s*(\d+)/)?.[1]);
   assert.equal(freeCap, 25);

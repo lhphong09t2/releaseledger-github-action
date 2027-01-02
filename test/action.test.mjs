@@ -33,6 +33,8 @@ import {
 } from '../lib/attestation_engine.mjs';
 import {
   DEFAULT_PUBLIC_KEY_SPKI_B64,
+  fromBase64Url,
+  parseStrictIsoUtcMs,
   signOfflineLicense,
   verifyOfflineLicense,
 } from '../lib/license_engine.mjs';
@@ -969,7 +971,8 @@ test('Static and governance invariants: pure node20 dist/index.mjs zero-shell, l
   assert.match(readme, /pending Atlassian Marketplace review/i);
   assert.equal(readme.includes(['9188', '10439'].join('')), false, 'Must never link pending ReleaseLedger Jira listing ID');
   assert.ok(readme.includes('186366063'), 'Must link live AuditPack for Jira');
-  assert.ok(readme.includes('https://tools.revclamp.com/release-attestation/'));
+  assert.ok(readme.includes('https://releaseledger-cli.revclamp.com/'));
+  assert.equal(readme.includes('https://tools.revclamp.com/release-attestation/'), false);
 
   const runtimeFiles = [
     'dist/index.mjs',
@@ -1831,6 +1834,756 @@ test('verifyOfflineLicense fails closed with INVALID_CLOCK when nowDate is NaN',
     });
     assert.equal(res.valid, false);
     assert.equal(res.status, 'INVALID_CLOCK');
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Pre-serialization/pre-signing secret scrubbing, percent-bearing error paths, BiDi stripping, and JWK signing-key-file masking', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    // 1. JSON-special secret (quotes + backslash) in env token never leaks into manifest-out or sarif-file
+    const quoteSec = 'gh_custom_"quote"\\slash_998877';
+    const quoteCommits = path.join(fx.workspaceDir, 'quote_commits.json');
+    fs.writeFileSync(
+      quoteCommits,
+      JSON.stringify([{ sha: 'abcdef1234567890', message: `PAY-101 leak ${quoteSec}`, author: 'dev' }])
+    );
+    const quoteBase = path.join(fx.workspaceDir, 'quote_baseline.json');
+    fs.writeFileSync(
+      quoteBase,
+      JSON.stringify({ artifacts: [{ path: `dist/file-${quoteSec}.bin`, sha256: '0'.repeat(64) }] })
+    );
+    const quoteRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_GITHUB-TOKEN': quoteSec,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'quote_commits.json',
+        'INPUT_BASELINE-MANIFEST': 'quote_baseline.json',
+        'INPUT_MANIFEST-OUT': 'out/quote_manifest.json',
+        'INPUT_SARIF-FILE': 'out/quote.sarif',
+      },
+    });
+    assert.equal(quoteRes.exitCode, 1);
+    const quoteManRaw = fs.readFileSync(path.join(fx.workspaceDir, 'out/quote_manifest.json'), 'utf8');
+    const quoteSarifRaw = fs.readFileSync(path.join(fx.workspaceDir, 'out/quote.sarif'), 'utf8');
+    const quoteMan = JSON.parse(quoteManRaw);
+    const quoteSarif = JSON.parse(quoteSarifRaw);
+    assert.equal(quoteSarif.version, '2.1.0');
+    assert.ok(quoteMan.secretsScrubbedCount >= 1);
+    assert.ok(quoteMan.violations.some((v) => v.ruleId === 'RL-005'));
+    const quoteEscaped = JSON.stringify(quoteSec).slice(1, -1);
+    for (const surface of [quoteManRaw, quoteSarifRaw, stripAddMaskLines(quoteRes.stdout), quoteRes.stderr]) {
+      assert.equal(surface.includes(quoteSec), false, 'Raw JSON-special secret must never leak');
+      assert.equal(surface.includes(quoteEscaped), false, 'JSON-escaped secret must never leak');
+      assert.equal(surface.includes('slash_998877'), false, 'Secret tail must never leak');
+    }
+
+    // 2. Opaque env token scrubbed BEFORE canonical hashing and Ed25519 signing -> digest & signature stay valid!
+    const opaqueSec = 'corp_opaque_tok_abcdef987654';
+    const opaqueCommits = path.join(fx.workspaceDir, 'opaque_commits.json');
+    fs.writeFileSync(
+      opaqueCommits,
+      JSON.stringify([{ sha: 'abcdef1234567890', message: `PAY-102 token ${opaqueSec}`, author: 'dev' }])
+    );
+    const sigRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.runnerTempDir,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_GITHUB-TOKEN': opaqueSec,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'opaque_commits.json',
+        'INPUT_SIGNING-KEY-FILE': fx.orgSignPrivPath,
+        'INPUT_MANIFEST-OUT': 'out/opaque_signed.json',
+      },
+    });
+    assert.equal(sigRes.exitCode, 1);
+    const writtenSignedRaw = fs.readFileSync(path.join(fx.workspaceDir, 'out/opaque_signed.json'), 'utf8');
+    assert.equal(writtenSignedRaw.includes(opaqueSec), false);
+    const writtenSigned = JSON.parse(writtenSignedRaw);
+    assert.ok(writtenSigned.secretsScrubbedCount >= 1);
+    const unsignedClone = { ...writtenSigned };
+    delete unsignedClone.manifest_sha256;
+    delete unsignedClone.attestationSignature;
+    const recomputedUnsigned = canonicalJsonStringify(unsignedClone);
+    const recomputedSha = crypto.createHash('sha256').update(recomputedUnsigned, 'utf8').digest('hex');
+    assert.equal(recomputedSha, writtenSigned.manifest_sha256, 'Written manifest_sha256 must match unsigned canonical JSON');
+    assert.equal(writtenSigned.attestationSignature.manifestSha256, recomputedSha);
+    const sigVerified = crypto.verify(
+      null,
+      Buffer.from(recomputedUnsigned, 'utf8'),
+      fx.orgSignKp.publicKey,
+      fromBase64Url(writtenSigned.attestationSignature.signatureBase64Url)
+    );
+    assert.equal(sigVerified, true, 'Ed25519 signature must verify cleanly on written scrubbed manifest');
+
+    // 3. Percent-bearing secret scrubbed BEFORE escapeWorkflowData encodes % -> %25 on error path
+    const pctSec = 'corp_pct_%25_tok_555666';
+    const pctRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_GITHUB-TOKEN': pctSec,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_MAX-FILES': pctSec,
+      },
+    });
+    assert.equal(pctRes.exitCode, 2);
+    assert.ok(
+      pctRes.stdout.includes('::add-mask::corp_pct_%2525_tok_555666'),
+      '::add-mask:: must escape % to %25 via escapeWorkflowData'
+    );
+    assert.equal(pctRes.stdout.includes(`::add-mask::${pctSec}\n`), false);
+    assert.equal(pctRes.stderr.includes(pctSec), false);
+    assert.equal(pctRes.stderr.includes('corp_pct_%2525_tok_555666'), false);
+    assert.equal(pctRes.stderr.includes('555666'), false);
+
+    // 4. Unicode BiDi override/isolate controls stripped across ALL outputs
+    const bidiDir = path.join(fx.workspaceDir, 'bidi_dist');
+    fs.mkdirSync(bidiDir);
+    const rlo = '\u202E';
+    const lri = '\u2066';
+    fs.writeFileSync(path.join(bidiDir, `invoice-${rlo}gpj.exe`), 'bidi-payload');
+    const bidiCommits = path.join(fx.workspaceDir, 'bidi_commits.json');
+    fs.writeFileSync(
+      bidiCommits,
+      JSON.stringify([{ sha: 'abcdef1234567890', message: `PAY-200 ${rlo}txt.exe ${lri}note`, author: `dev${rlo}` }])
+    );
+    const bidiSummary = path.join(fx.tmp, 'bidi_summary.md');
+    const bidiRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_STEP_SUMMARY: bidiSummary,
+        'INPUT_ARTIFACTS-PATH': 'bidi_dist',
+        'INPUT_RELEASE-VERSION': `v2.14.0${rlo}`,
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'bidi_commits.json',
+        'INPUT_REQUIRE-APPROVAL': 'true',
+        'INPUT_MANIFEST-OUT': 'out/bidi_manifest.json',
+        'INPUT_MARKDOWN-OUT': 'out/bidi_pack.md',
+        'INPUT_SARIF-FILE': 'out/bidi.sarif',
+      },
+    });
+    assert.equal(bidiRes.exitCode, 1);
+    const bidiSurfaces = [
+      bidiRes.stdout,
+      bidiRes.stderr,
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi_manifest.json'), 'utf8'),
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi_pack.md'), 'utf8'),
+      fs.readFileSync(bidiSummary, 'utf8'),
+      fs.readFileSync(path.join(fx.workspaceDir, 'out/bidi.sarif'), 'utf8'),
+      escapeMarkdownCell(`x${rlo}y${lri}z`),
+      escapeHtmlMarkdown(`x${rlo}y${lri}z`),
+      sanitizeSarifUri(`dir/${rlo}file.exe`),
+    ];
+    for (const s of bidiSurfaces) {
+      assert.equal(/[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/.test(s), false, 'BiDi control leaked into output');
+    }
+
+    // 5. JWK JSON signing-key-file signs cleanly AND masks private scalar 'd'
+    const jwkPriv = fx.orgSignKp.privateKey.export({ format: 'jwk' });
+    const jwkPath = path.join(fx.runnerTempDir, 'org-sign-ed25519.jwk.json');
+    fs.writeFileSync(jwkPath, JSON.stringify(jwkPriv, null, 2));
+    const jwkCommits = path.join(fx.workspaceDir, 'jwk_commits.json');
+    fs.writeFileSync(
+      jwkCommits,
+      JSON.stringify([{ sha: 'abcdef1234567890', message: `PAY-301 check ${jwkPriv.d}`, author: 'dev' }])
+    );
+    const jwkRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        RUNNER_TEMP: fx.runnerTempDir,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'jwk_commits.json',
+        'INPUT_SIGNING-KEY-FILE': jwkPath,
+        'INPUT_MANIFEST-OUT': 'out/jwk_signed.json',
+      },
+    });
+    assert.equal(jwkRes.exitCode, 1, 'Commit containing JWK scalar d triggers RL-005 while still signing cleanly');
+    assert.ok(jwkRes.stdout.includes(`::add-mask::${jwkPriv.d}`), 'JWK private scalar d must be masked via ::add-mask::');
+    const jwkManRaw = fs.readFileSync(path.join(fx.workspaceDir, 'out/jwk_signed.json'), 'utf8');
+    assert.equal(jwkManRaw.includes(jwkPriv.d), false, 'JWK private scalar d must never leak into manifest');
+    assert.equal(stripAddMaskLines(jwkRes.stdout).includes(jwkPriv.d), false, 'JWK scalar d must never leak to stdout');
+    const jwkMan = JSON.parse(jwkManRaw);
+    assert.equal(jwkMan.attestationSignature.algorithm, 'Ed25519');
+    const jwkUnsigned = { ...jwkMan };
+    delete jwkUnsigned.manifest_sha256;
+    delete jwkUnsigned.attestationSignature;
+    const jwkUnsignedStr = canonicalJsonStringify(jwkUnsigned);
+    assert.equal(
+      crypto.verify(
+        null,
+        Buffer.from(jwkUnsignedStr, 'utf8'),
+        fx.orgSignKp.publicKey,
+        fromBase64Url(jwkMan.attestationSignature.signatureBase64Url)
+      ),
+      true,
+      'JWK-signed manifest must verify cleanly against Ed25519 public key'
+    );
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('Rule precision (RL-003 standards denylist, RL-004 PR review freshness/CHANGES_REQUESTED/object approvers, RL-005 benign prose, RL-006 extra artifacts) and skipped symlink visibility', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    // 1. RL-005 benign corporate commits pass with 0 false positives and preserve Jira keys
+    const benignMessages = [
+      'design-tokens: PAY-420 Update dark mode palette',
+      'passwordless: Enable WebAuthn passkeys (PAY-421)',
+      'tokenizer: Upgrade BPE vocabulary (PAY-422)',
+      'Password: Required for legacy endpoints (PAY-423)',
+      'Secrets: Managed via AWS KMS (PAY-424)',
+      'Token: OAuth2 PKCE refresh flow (PAY-425)',
+      'docs: PAY-426 Support Bearer OAuth2.0 and RFC-6750',
+      'fix: PAY-427 Basic Base64Url encoding helper',
+      'Password: Required',
+      'Secrets: Managed',
+      'Token: OAuth2',
+    ];
+    for (const msg of benignMessages) {
+      const r = redactReleaseText(msg);
+      assert.equal(r.redactionCount, 0, `False positive on benign commit: "${msg}"`);
+      assert.equal(r.redactedText, msg);
+    }
+    const benignCommitsPath = path.join(fx.workspaceDir, 'benign_commits.json');
+    fs.writeFileSync(
+      benignCommitsPath,
+      JSON.stringify(
+        benignMessages.slice(0, 8).map((message, idx) => ({
+          sha: `abcdef123456789${idx}`,
+          message,
+          author: 'eng',
+        }))
+      )
+    );
+    const benignRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'benign_commits.json',
+        'INPUT_REQUIRE-TICKET-LINK': 'true',
+      },
+    });
+    assert.equal(benignRes.exitCode, 0, benignRes.stderr || benignRes.stdout);
+    assert.equal(
+      benignRes.outputs.tickets,
+      'PAY-420,PAY-421,PAY-422,PAY-423,PAY-424,PAY-425,PAY-426,PAY-427',
+      'Jira keys preserved and RFC-6750 excluded'
+    );
+
+    // Real KV/Bearer/Basic credentials still trigger RL-005
+    assert.ok(redactReleaseText('api_key: x9a8b7c6d5e4f321').redactionCount >= 1);
+    assert.ok(redactReleaseText('db_password=s3cr3tP@ss!99').redactionCount >= 1);
+    assert.ok(redactReleaseText('Bearer tok_live_9f8e7d6c5b4a3210xyz').redactionCount >= 1);
+    assert.ok(redactReleaseText(`Basic ${Buffer.from('admin:s3cr3t').toString('base64')}`).redactionCount >= 1);
+
+    // 2. RL-003 technical standards denylist rejects SHA-256, UTF-8, ISO-27001, TLS-1.3, RFC-6750, CVE-2026-1234, HTTP-2
+    assert.deepEqual(
+      extractTicketKeys('chore: enforce SHA-256, UTF-8, ISO-27001, TLS-1.3, RFC-6750, CVE-2026-1234, HTTP-2, RL-005'),
+      []
+    );
+    const stdCommits = path.join(fx.workspaceDir, 'std_commits.json');
+    fs.writeFileSync(
+      stdCommits,
+      JSON.stringify([{ sha: 'abcdef1234567890', message: 'chore: enforce SHA-256 and UTF-8 for ISO-27001 / TLS-1.3', author: 'dev' }])
+    );
+    const stdRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_COMMITS-FILE': 'std_commits.json',
+        'INPUT_REQUIRE-TICKET-LINK': 'true',
+      },
+    });
+    assert.equal(stdRes.exitCode, 1);
+    assert.ok(stdRes.attestation.violations.some((v) => v.ruleId === 'RL-003'));
+
+    // 3. RL-004: case-insensitive reviewer state, unresolved CHANGES_REQUESTED, stale commit_id, malformed API payloads
+    const evFile = path.join(fx.tmp, 'rl004_ev.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 88 } }));
+    const apiTok = ['gh', 's_', 'R'.repeat(32)].join('');
+
+    const runPrMock = (prPayload, reviewsPayload) =>
+      runReleaseLedgerAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        fetchImpl: async (url) =>
+          new Response(JSON.stringify(String(url).includes('/reviews') ? reviewsPayload : prPayload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          }),
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          GITHUB_REPOSITORY: 'lhphong09t2/demo-repo',
+          GITHUB_EVENT_PATH: evFile,
+          'INPUT_GITHUB-TOKEN': apiTok,
+          'INPUT_FETCH-PR-METADATA': 'true',
+          'INPUT_REQUIRE-APPROVAL': 'true',
+          'INPUT_ARTIFACTS-PATH': 'dist',
+          'INPUT_RELEASE-VERSION': 'v2.14.0',
+          'INPUT_COMMIT-SHA': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        },
+      });
+
+    // 3a. Case-insensitive override: Bob APPROVED then bob CHANGES_REQUESTED -> FAIL RL-004
+    const caseRes = await runPrMock(
+      { title: 'PAY-1', user: { login: 'alice' }, head: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } },
+      [
+        { user: { login: 'Bob' }, state: 'APPROVED', commit_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+        { user: { login: 'bob' }, state: 'CHANGES_REQUESTED', commit_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+      ]
+    );
+    assert.equal(caseRes.exitCode, 1);
+    assert.ok(caseRes.attestation.violations.some((v) => v.ruleId === 'RL-004'));
+
+    // 3b. Unresolved CHANGES_REQUESTED from sec-lead blocks even with fresh bob approval
+    const crRes = await runPrMock(
+      { title: 'PAY-1', user: { login: 'alice' }, head: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } },
+      [
+        { user: { login: 'bob' }, state: 'APPROVED', commit_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+        { user: { login: 'sec-lead' }, state: 'CHANGES_REQUESTED', commit_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' },
+      ]
+    );
+    assert.equal(crRes.exitCode, 1);
+    assert.ok(crRes.attestation.violations.some((v) => v.ruleId === 'RL-004' && v.message.includes('CHANGES_REQUESTED')));
+
+    // 3c. Stale approval on older commit_id fails RL-004
+    const staleRes = await runPrMock(
+      { title: 'PAY-1', user: { login: 'alice' }, head: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } },
+      [{ user: { login: 'bob' }, state: 'APPROVED', commit_id: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' }]
+    );
+    assert.equal(staleRes.exitCode, 1);
+    assert.ok(staleRes.attestation.violations.some((v) => v.ruleId === 'RL-004' && /stale/i.test(v.message)));
+
+    // 3d. Fresh approval on matching head SHA passes RL-004
+    const freshRes = await runPrMock(
+      { title: 'PAY-1', user: { login: 'alice' }, head: { sha: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' } },
+      [{ user: { login: 'bob' }, state: 'APPROVED', commit_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }]
+    );
+    assert.equal(freshRes.exitCode, 0, freshRes.stderr || freshRes.stdout);
+
+    // 3e. Non-object PR / non-array reviews fail closed (exit 2)
+    const badPrPayload = await runPrMock(['not-an-object'], []);
+    assert.equal(badPrPayload.exitCode, 2);
+    const badRevPayload = await runPrMock(
+      { title: 'PAY-1', user: { login: 'alice' } },
+      { unexpected: 'object-not-array' }
+    );
+    assert.equal(badRevPayload.exitCode, 2);
+
+    // 3f. Object-shaped approvers [{ login: 'alice' }] never bypass SoD as '[object Object]' & invalid number -> null
+    const selfObjAtt = buildReleaseAttestation({
+      artifacts: [{ path: 'a.bin', sha256: '0'.repeat(64), sizeBytes: 4 }],
+      commitSha: 'abcdef1234567890',
+      releaseVersion: 'v2.14.0',
+      requireApproval: true,
+      prMetadata: { number: null, title: 'PAY-1', author: 'alice', approvers: [{ login: 'alice' }] },
+      timestampUtc: now.toISOString(),
+    });
+    assert.equal(selfObjAtt.passed, false);
+    assert.deepEqual(selfObjAtt.prMeta.approvers, ['alice']);
+    assert.deepEqual(selfObjAtt.prMeta.independentApprovers, []);
+    assert.equal(selfObjAtt.prMeta.number, null);
+    for (const badNum of ['', false, 0, -5]) {
+      const att = buildReleaseAttestation({
+        artifacts: [{ path: 'a.bin', sha256: '0'.repeat(64), sizeBytes: 4 }],
+        commitSha: 'abcdef1234567890',
+        releaseVersion: 'v2.14.0',
+        prMetadata: { number: badNum, title: 'PAY-1', author: 'alice', approvers: [{ login: 'bob' }] },
+        timestampUtc: now.toISOString(),
+      });
+      assert.equal(att.prMeta.number, null, `PR number ${JSON.stringify(badNum)} must normalize to null`);
+    }
+
+    // 4. RL-006 fails closed on unexpected extra artifacts absent from baseline-manifest
+    const baseDir = path.join(fx.workspaceDir, 'rl006_dir');
+    fs.mkdirSync(baseDir);
+    fs.writeFileSync(path.join(baseDir, 'app.tar.gz'), 'known-release-bytes');
+    const initBase = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'rl006_dir',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_MANIFEST-OUT': 'out/rl006_base.json',
+      },
+    });
+    assert.equal(initBase.exitCode, 0);
+    fs.writeFileSync(path.join(baseDir, 'unexpected-extra.bin'), 'injected-bytes');
+    const extraRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'rl006_dir',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_BASELINE-MANIFEST': 'out/rl006_base.json',
+      },
+    });
+    assert.equal(extraRes.exitCode, 1);
+    assert.equal(extraRes.attestation.baselineSummary.added, 1);
+    assert.ok(extraRes.attestation.violations.some((v) => v.ruleId === 'RL-006' && v.target === 'unexpected-extra.bin'));
+
+    // 5. Skipped symlinks inside artifacts-path recorded in manifest.skippedEntries, stdout Notices, and ::warning::
+    const symVisDir = path.join(fx.workspaceDir, 'sym_vis_dir');
+    fs.mkdirSync(symVisDir);
+    fs.writeFileSync(path.join(symVisDir, 'ok.bin'), 'regular-bytes');
+    fs.symlinkSync(path.join(symVisDir, 'ok.bin'), path.join(symVisDir, 'link.bin'));
+    const symVisRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'sym_vis_dir',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_MANIFEST-OUT': 'out/sym_vis_manifest.json',
+      },
+    });
+    assert.equal(symVisRes.exitCode, 0);
+    const symVisMan = JSON.parse(fs.readFileSync(path.join(fx.workspaceDir, 'out/sym_vis_manifest.json'), 'utf8'));
+    assert.deepEqual(symVisMan.skippedEntries, ['symlink:link.bin']);
+    assert.match(symVisRes.stdout, /Notices:/);
+    assert.match(symVisRes.stdout, /Skipped symbolic link inside artifacts-path: "link\.bin"/);
+    assert.match(symVisRes.stdout, /::warning title=ReleaseLedger ScanNotice::Skipped symbolic link/);
+
+    // 5b. Non-regular FIFO entry inside artifacts-path recorded in skippedEntries, Notices, and ::warning::
+    if (process.platform !== 'win32') {
+      const fifoPath = path.join(symVisDir, 'pipe.fifo');
+      const mk = spawnSync('mkfifo', [fifoPath], { encoding: 'utf8' });
+      if (mk.status === 0) {
+        const fifoRes = await runReleaseLedgerAction({
+          cwd: fx.workspaceDir,
+          nowDate: now,
+          env: {
+            GITHUB_WORKSPACE: fx.workspaceDir,
+            'INPUT_ARTIFACTS-PATH': 'sym_vis_dir',
+            'INPUT_RELEASE-VERSION': 'v2.14.0',
+            'INPUT_COMMIT-SHA': 'abcdef1234567890',
+            'INPUT_MANIFEST-OUT': 'out/fifo_vis_manifest.json',
+          },
+        });
+        assert.equal(fifoRes.exitCode, 0);
+        const fifoMan = JSON.parse(fs.readFileSync(path.join(fx.workspaceDir, 'out/fifo_vis_manifest.json'), 'utf8'));
+        assert.ok(fifoMan.skippedEntries.includes('fifo:pipe.fifo'));
+        assert.match(fifoRes.stdout, /Skipped non-regular fifo entry inside artifacts-path: "pipe\.fifo"/);
+        assert.match(fifoRes.stdout, /::warning title=ReleaseLedger ScanNotice::Skipped non-regular fifo entry/);
+      }
+    }
+  } finally {
+    fs.rmSync(fx.tmp, { recursive: true, force: true });
+  }
+});
+
+test('License engine & runner hardening: maxSeats, strict claims/dates/clock, direct-object guards, polar_cache_lease refusal, publicKeyPem, REVCLAMP_LICENSE_KEY, SAFE_REPO_RE, Team 2500 cap, and strict policy-file audit trail', async () => {
+  const fx = buildFixtures();
+  const now = new Date('2026-12-25T14:00:00Z');
+  try {
+    const pubPem = fx.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    // 1. maxSeats upper bounds (100 team, 1000 enterprise) -> INVALID_SEATS
+    const overTeam = signOfflineLicense({ ...fx.teamLic, seats: 101 }, fx.privateKey);
+    const overTeamCheck = verifyOfflineLicense(overTeam, { publicKey: fx.publicKey, nowDate: now });
+    assert.equal(overTeamCheck.valid, false);
+    assert.equal(overTeamCheck.status, 'INVALID_SEATS');
+
+    const overEnt = signOfflineLicense({ ...fx.teamLic, plan: 'enterprise', seats: 1001 }, fx.privateKey);
+    const overEntCheck = verifyOfflineLicense(overEnt, { publicKey: fx.publicKey, nowDate: now });
+    assert.equal(overEntCheck.valid, false);
+    assert.equal(overEntCheck.status, 'INVALID_SEATS');
+
+    // 2. Non-empty trimmed string enforcement in signOfflineLicense & verifyOfflineLicense
+    assert.throws(() => signOfflineLicense({ ...fx.teamLic, org: undefined }, fx.privateKey));
+    assert.throws(() => signOfflineLicense({ ...fx.teamLic, licenseId: '   ' }, fx.privateKey));
+    assert.equal(
+      verifyOfflineLicense({ ...fx.teamLic, org: '   ' }, { publicKey: fx.publicKey, nowDate: now }).status,
+      'MISSING_CLAIMS'
+    );
+    assert.equal(
+      verifyOfflineLicense({ ...fx.teamLic, licenseId: 123 }, { publicKey: fx.publicKey, nowDate: now }).status,
+      'MISSING_CLAIMS'
+    );
+
+    // 3. Defined non-Date nowDate fails closed (INVALID_CLOCK / exit 2)
+    assert.equal(verifyOfflineLicense(fx.teamLic, { publicKey: fx.publicKey, nowDate: 'not-a-date' }).status, 'INVALID_CLOCK');
+    assert.equal(verifyOfflineLicense(fx.teamLic, { publicKey: fx.publicKey, nowDate: null }).status, 'INVALID_CLOCK');
+    const badRunnerClock = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: 'not-a-date',
+      env: { GITHUB_WORKSPACE: fx.workspaceDir, 'INPUT_ARTIFACTS-PATH': 'dist' },
+    });
+    assert.equal(badRunnerClock.exitCode, 2);
+
+    // 4. Strict ISO-8601 UTC/offset parsing rejects calendar rollovers & non-ISO dates
+    assert.equal(Number.isNaN(parseStrictIsoUtcMs('2027-02-30T00:00:00Z')), true);
+    assert.equal(Number.isNaN(parseStrictIsoUtcMs('Dec 31 2027')), true);
+    assert.equal(Number.isFinite(parseStrictIsoUtcMs('2027-12-11T00:00:00Z')), true);
+    assert.equal(Number.isFinite(parseStrictIsoUtcMs('2027-12-11T02:00:00+02:00')), true);
+    assert.equal(
+      verifyOfflineLicense({ ...fx.teamLic, expiresAt: '2027-02-30T00:00:00Z' }, { publicKey: fx.publicKey, nowDate: now }).status,
+      'INVALID_DATES'
+    );
+
+    // 5. Direct object prototype-key & nesting depth > 16 validation
+    const protoObj = { ...fx.teamLic };
+    Object.defineProperty(protoObj, 'constructor', { value: { prototype: {} }, enumerable: true });
+    assert.equal(verifyOfflineLicense(protoObj, { publicKey: fx.publicKey, nowDate: now }).status, 'MALFORMED_LICENSE');
+    let deepObj = { leaf: true };
+    for (let i = 0; i < 20; i += 1) deepObj = { child: deepObj };
+    assert.equal(
+      verifyOfflineLicense({ ...fx.teamLic, extra: deepObj }, { publicKey: fx.publicKey, nowDate: now }).status,
+      'MALFORMED_LICENSE'
+    );
+
+    // 6. Explicit OFFLINE_PLAN_NOT_ALLOWED for polar_cache_lease / monthly / online / team_monthly / starter + MALFORMED_JSON guidance
+    for (const disallowed of [
+      { ...fx.teamLic, kind: 'polar_cache_lease' },
+      { ...fx.teamLic, billingCadence: 'monthly' },
+      { ...fx.teamLic, licenseMode: 'online' },
+      { ...fx.teamLic, plan: 'team_monthly' },
+      { ...fx.teamLic, plan: 'starter' },
+    ]) {
+      const check = verifyOfflineLicense(disallowed, { publicKey: fx.publicKey, nowDate: now });
+      assert.equal(check.valid, false);
+      assert.equal(check.status, 'OFFLINE_PLAN_NOT_ALLOWED');
+      assert.ok(check.error.includes('https://releaseledger-cli.revclamp.com/#pricing'));
+    }
+    const rawPolarCheck = verifyOfflineLicense('RLPRO-ABCD-1234-EFGH-5678', { publicKey: fx.publicKey, nowDate: now });
+    assert.equal(rawPolarCheck.status, 'MALFORMED_JSON');
+    assert.ok(rawPolarCheck.error.includes('releaseledger-pro license activate'));
+    assert.ok(rawPolarCheck.error.includes('https://releaseledger-cli.revclamp.com/#pricing'));
+
+    // 7. options.publicKeyPem parity & EXPIRED canonical pricing URL + cleanClaims
+    const pemOk = verifyOfflineLicense(fx.teamLic, { publicKeyPem: pubPem, nowDate: now });
+    assert.equal(pemOk.valid, true);
+    const expiredCheck = verifyOfflineLicense(fx.teamLic, { publicKeyPem: pubPem, nowDate: new Date('2029-01-01T00:00:00Z') });
+    assert.equal(expiredCheck.status, 'EXPIRED');
+    assert.ok(expiredCheck.error.includes('https://releaseledger-cli.revclamp.com/#pricing'));
+    assert.equal(expiredCheck.claims.org, 'Acme Release Engineering');
+    assert.equal(expiredCheck.claims.signature, undefined);
+
+    // 8. REVCLAMP_LICENSE_KEY accepted & masked (and invalid value fails closed instead of silently falling back to Free)
+    const revclampOk = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKeyPem: pubPem,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(revclampOk.exitCode, 0, revclampOk.stderr || revclampOk.stdout);
+    assert.equal(revclampOk.outputs.tier, 'team');
+    assert.ok(revclampOk.stdout.includes(`::add-mask::${fx.teamLic.signature}`));
+
+    const revclampBad = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAMP_LICENSE_KEY: 'INVALID_LICENSE_CANARY_9988',
+        'INPUT_ARTIFACTS-PATH': 'dist',
+      },
+    });
+    assert.equal(revclampBad.exitCode, 2);
+    assert.ok(revclampBad.stdout.includes('::add-mask::INVALID_LICENSE_CANARY_9988'));
+
+    // 9. SAFE_REPO_RE rejects '.' and '..' segments before outbound fetch
+    let fetchCalls = 0;
+    const evFile = path.join(fx.tmp, 'repo_ev.json');
+    fs.writeFileSync(evFile, JSON.stringify({ pull_request: { number: 42 } }));
+    for (const badRepo of ['../admin', './admin', 'org/..', 'org/.']) {
+      const r = await runReleaseLedgerAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        fetchImpl: async () => {
+          fetchCalls += 1;
+          throw new Error('SHOULD_NOT_FETCH');
+        },
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          GITHUB_REPOSITORY: badRepo,
+          GITHUB_EVENT_PATH: evFile,
+          'INPUT_GITHUB-TOKEN': ['gh', 's_', 'T'.repeat(32)].join(''),
+          'INPUT_FETCH-PR-METADATA': 'true',
+          'INPUT_POST-PR-COMMENT': 'true',
+          'INPUT_ARTIFACTS-PATH': 'dist',
+          'INPUT_RELEASE-VERSION': 'v2.14.0',
+          'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        },
+      });
+      assert.equal(r.exitCode, 0);
+    }
+    assert.equal(fetchCalls, 0, 'Traversal GITHUB_REPOSITORY must trigger zero outbound API calls');
+
+    // 10. Free explicit max-files cap includes pricing URL; Team Pro 2,500 cap directs to Enterprise (never "Increase max-files")
+    const freeMaxRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_MAX-FILES': '30',
+      },
+    });
+    assert.equal(freeMaxRes.exitCode, 2);
+    assert.ok(freeMaxRes.stderr.includes('https://releaseledger-cli.revclamp.com/#pricing'));
+
+    const teamOverDir = path.join(fx.workspaceDir, 'team_over_2500');
+    fs.mkdirSync(teamOverDir);
+    for (let i = 0; i < 2501; i += 1) {
+      fs.writeFileSync(path.join(teamOverDir, `f_${String(i).padStart(4, '0')}.bin`), 'x');
+    }
+    const teamOverRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'team_over_2500',
+        'INPUT_MAX-FILES': '3000',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+      },
+    });
+    assert.equal(teamOverRes.exitCode, 2);
+    assert.equal(teamOverRes.stderr.includes('Increase max-files'), false, 'Team 2500 cap must never say Increase max-files');
+    assert.match(teamOverRes.stderr, /Enterprise/i);
+    assert.ok(teamOverRes.stderr.includes('5,000'));
+    assert.ok(teamOverRes.stderr.includes('https://releaseledger-cli.revclamp.com/#pricing'));
+
+    // 11. Strict policy-file validation & waiver audit trail (owner, reason, expiresAt, non-waivable RL-005/RL-007)
+    const badPolicies = [
+      ['pol_unknown_key.json', { waivedRules: ['RL-006'], unexpectedField: true }],
+      ['pol_unknown_rule.json', { waivedRules: ['RL-999'] }],
+      ['pol_rl005.json', { waivedRules: ['RL-005'] }],
+      ['pol_rl007.json', { waivedRules: ['RL-007'] }],
+      ['pol_bad_exp.json', { waivedRules: ['RL-006'], expiresAt: '2027-02-30T00:00:00Z' }],
+    ];
+    for (const [fname, obj] of badPolicies) {
+      fs.writeFileSync(path.join(fx.workspaceDir, fname), JSON.stringify(obj));
+      const r = await runReleaseLedgerAction({
+        cwd: fx.workspaceDir,
+        nowDate: now,
+        publicKey: fx.publicKey,
+        env: {
+          GITHUB_WORKSPACE: fx.workspaceDir,
+          REVCLAMP_LICENSE_KEY: fx.licJson,
+          'INPUT_ARTIFACTS-PATH': 'dist',
+          'INPUT_RELEASE-VERSION': 'v2.14.0',
+          'INPUT_COMMIT-SHA': 'abcdef1234567890',
+          'INPUT_POLICY-FILE': fname,
+        },
+      });
+      assert.equal(r.exitCode, 2, `Expected exit 2 for invalid policy-file ${fname}`);
+    }
+
+    // Active audited waiver recorded in manifest and summary
+    const auditedPol = path.join(fx.workspaceDir, 'audited_pol.json');
+    fs.writeFileSync(
+      auditedPol,
+      JSON.stringify({
+        waivedRules: ['RL-004'],
+        owner: 'sec-lead@acme.example',
+        reason: 'Emergency hotfix INC-404',
+        expiresAt: '2027-06-01T00:00:00Z',
+      })
+    );
+    const auditedSum = path.join(fx.tmp, 'audited_sum.md');
+    const auditedRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        GITHUB_STEP_SUMMARY: auditedSum,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_REQUIRE-APPROVAL': 'true',
+        'INPUT_POLICY-FILE': 'audited_pol.json',
+        'INPUT_MANIFEST-OUT': 'out/audited_manifest.json',
+      },
+    });
+    assert.equal(auditedRes.exitCode, 0, auditedRes.stderr || auditedRes.stdout);
+    const auditedMan = JSON.parse(fs.readFileSync(path.join(fx.workspaceDir, 'out/audited_manifest.json'), 'utf8'));
+    assert.deepEqual(auditedMan.waivedRuleIds, ['RL-004']);
+    assert.equal(auditedMan.waiversApplied[0].owner, 'sec-lead@acme.example');
+    assert.equal(auditedMan.waiversApplied[0].expiresAt, '2027-06-01T00:00:00Z');
+    const auditedSumText = fs.readFileSync(auditedSum, 'utf8');
+    assert.ok(auditedSumText.includes('Waiver Audit Trail'));
+    assert.ok(auditedSumText.includes('RL-004'));
+    assert.ok(auditedSumText.includes('sec-lead@acme.example'));
+    assert.ok(auditedSumText.includes('2027-06-01T00:00:00Z'));
+
+    // Expired waiver is NOT applied and surfaces in expiredWaivers + warning notice
+    const expiredPol = path.join(fx.workspaceDir, 'expired_pol.json');
+    fs.writeFileSync(
+      expiredPol,
+      JSON.stringify({
+        waivedRules: ['RL-004'],
+        owner: 'sec-lead@acme.example',
+        expiresAt: '2026-12-01T00:00:00Z',
+      })
+    );
+    const expiredPolRes = await runReleaseLedgerAction({
+      cwd: fx.workspaceDir,
+      nowDate: now,
+      publicKey: fx.publicKey,
+      env: {
+        GITHUB_WORKSPACE: fx.workspaceDir,
+        REVCLAMP_LICENSE_KEY: fx.licJson,
+        'INPUT_ARTIFACTS-PATH': 'dist',
+        'INPUT_RELEASE-VERSION': 'v2.14.0',
+        'INPUT_COMMIT-SHA': 'abcdef1234567890',
+        'INPUT_REQUIRE-APPROVAL': 'true',
+        'INPUT_POLICY-FILE': 'expired_pol.json',
+      },
+    });
+    assert.equal(expiredPolRes.exitCode, 1);
+    assert.equal(expiredPolRes.attestation.waivedCount, 0);
+    assert.equal(expiredPolRes.attestation.expiredWaivers.length, 1);
+    assert.match(expiredPolRes.stdout, /expired policy waiver/i);
   } finally {
     fs.rmSync(fx.tmp, { recursive: true, force: true });
   }

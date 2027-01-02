@@ -1,11 +1,11 @@
 {
   "name": "@revclamp/releaseledger-github-action",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Zero-egress GitHub Action for deterministic SOC 2 CC8.1 release attestation, streaming SHA-256 artifact manifests, Jira ticket traceability, and PR approval gates.",
   "type": "module",
   "main": "./dist/index.mjs",
   "license": "MIT",
-  "homepage": "https://tools.revclamp.com/release-attestation/",
+  "homepage": "https://releaseledger-cli.revclamp.com/",
   "repository": {
     "type": "git",
     "url": "https://github.com/lhphong09t2/releaseledger-github-action.git"
